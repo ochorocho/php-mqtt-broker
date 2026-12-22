@@ -12,6 +12,7 @@ use PhpMqtt\Broker\Protocol\Packet\PubrelPacket;
 use PhpMqtt\Broker\Protocol\Packet\SubackPacket;
 use PhpMqtt\Broker\Protocol\Packet\SubscribePacket;
 use PhpMqtt\Broker\Protocol\ProtocolVersion;
+use PHPUnit\Framework\Attributes\DataProvider;
 
 /**
  * Routing and delivery: who receives a message, how many times, and when.
@@ -160,6 +161,35 @@ final class PacketHandlerMessagingTest extends PacketHandlerTestCase
         $delivered = $this->lastSent($subscriber, PublishPacket::class);
         self::assertSame('online', $delivered->payload);
         self::assertTrue($delivered->retain, 'A retained message must be flagged as retained');
+    }
+
+    /**
+     * @return array<string, array{ProtocolVersion}>
+     */
+    public static function versions(): array
+    {
+        return ['3.1.1' => [ProtocolVersion::V311], '5.0' => [ProtocolVersion::V50]];
+    }
+
+    /**
+     * A client may drop a PUBLISH for a subscription it hasn't seen acknowledged (php-mqtt/client does), and Mosquitto
+     * sends the SUBACK first too.
+     */
+    #[DataProvider('versions')]
+    public function testTheSubackComesBeforeTheRetainedMessages(ProtocolVersion $version): void
+    {
+        $publisher = $this->connect('publisher');
+        $this->handler->handle($publisher, new PublishPacket(topicName: 'device/state', payload: 'online', retain: true));
+
+        $subscriber = $this->connect('subscriber', version: $version);
+        $this->handler->handle($subscriber, new SubscribePacket(1, [['topic' => 'device/+', 'qos' => 0]], $version));
+
+        $types = array_map(get_class(...), $this->sentPackets($subscriber, $version));
+        $suback = array_search(SubackPacket::class, $types, true);
+        $publish = array_search(PublishPacket::class, $types, true);
+        self::assertIsInt($suback);
+        self::assertIsInt($publish);
+        self::assertLessThan($publish, $suback);
     }
 
     public function testEmptyRetainedPayloadClearsTheRetainedMessage(): void

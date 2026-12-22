@@ -942,8 +942,12 @@ final class PacketHandler
 
         $returnCodes = [];
 
-        /** @var array<string, true> $retainedSent filters whose retained messages went out in this packet */
-        $retainedSent = [];
+        /**
+         * Filters whose retained messages go out after the SUBACK, once each.
+         *
+         * @var array<string, array{string, int}> $retainedToSend filter => [filter without the shared prefix, granted QoS]
+         */
+        $retainedToSend = [];
 
         foreach (array_values($packet->subscriptions) as $index => $sub) {
             // A single SUBSCRIBE could name hundreds of thousands of filters, each one a
@@ -1016,19 +1020,11 @@ final class PacketHandler
             // repetition. Once per filter per packet is what any client can use.
             // A shared subscription receives no retained messages (4.8.2): sent to whichever
             // member happened to subscribe, they would be neither shared nor useful.
-            if (!isset($retainedSent[$topic])
+            if (!isset($retainedToSend[$topic])
                 && !TopicFilter::isShared($topic)
-                && !$connection->isClosed()
                 && $this->shouldSendRetained($version, $retainHandling, $existingSubscription)
             ) {
-                $retainedSent[$topic] = true;
-                $this->deliverRetainedMessages(
-                    $connection,
-                    $clientId,
-                    TopicFilter::stripSharedPrefix($topic),
-                    $qos,
-                    $subscriptionIdentifier,
-                );
+                $retainedToSend[$topic] = [TopicFilter::stripSharedPrefix($topic), $qos];
             }
         }
 
@@ -1037,6 +1033,15 @@ final class PacketHandler
             returnCodes: $returnCodes,
             protocolVersion: $version,
         ));
+
+        // After the SUBACK, as Mosquitto does: a client may drop a PUBLISH for a
+        // subscription it hasn't seen acknowledged yet (php-mqtt/client does).
+        foreach ($retainedToSend as [$filter, $qos]) {
+            if ($connection->isClosed()) {
+                break;
+            }
+            $this->deliverRetainedMessages($connection, $clientId, $filter, $qos, $subscriptionIdentifier);
+        }
     }
 
     /**
