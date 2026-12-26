@@ -7,6 +7,7 @@ namespace PhpMqtt\Broker\Handler;
 use PhpMqtt\Broker\Auth\AuthFailureThrottle;
 use PhpMqtt\Broker\Auth\AuthenticatorInterface;
 use PhpMqtt\Broker\Auth\DeliveryAuthorizerInterface;
+use PhpMqtt\Broker\Auth\RetainAuthorizerInterface;
 use PhpMqtt\Broker\Configuration;
 use PhpMqtt\Broker\Connection\Connection;
 use PhpMqtt\Broker\Connection\ConnectionManager;
@@ -446,12 +447,12 @@ final class PacketHandler
         // Reject a will the client is not allowed to publish, rather than accepting
         // it at CONNECT and silently dropping it at disconnect time.
         if ($packet->hasWill && $packet->willTopic !== null
-            && !$this->authorize(
+            && (!$this->authorize(
                 fn(): bool => $this->authenticator->canPublish($clientId, $username, $packet->willTopic ?? ''),
                 'canPublish(will)',
                 $clientId,
                 $packet->willTopic,
-            )
+            ) || ($packet->willRetain && !$this->mayRetain($clientId, $username, $packet->willTopic)))
         ) {
             // No address here, deliberately. Reaching this needs a passed authentication
             // plus a custom ACL authenticator, so it reports a misconfigured client rather
@@ -784,7 +785,7 @@ final class PacketHandler
             'canPublish',
             $clientId,
             $packet->topicName,
-        )) {
+        ) || ($packet->retain && !$this->mayRetain($clientId, $connection->getUsername(), $packet->topicName))) {
             $this->rejectPublish($connection, $packet);
             return;
         }
@@ -1264,6 +1265,22 @@ final class PacketHandler
     }
 
     /**
+     * Whether a message may be kept as the topic's retained one: always, unless the
+     * authenticator implements RetainAuthorizerInterface and refuses it.
+     */
+    private function mayRetain(string $clientId, ?string $username, string $topic): bool
+    {
+        $authorizer = $this->authenticator;
+
+        return !$authorizer instanceof RetainAuthorizerInterface || $this->authorize(
+            fn(): bool => $authorizer->canRetain($clientId, $username, $topic),
+            'canRetain',
+            $clientId,
+            $topic,
+        );
+    }
+
+    /**
      * Acknowledge a denied PUBLISH without routing it.
      *
      * MQTT 5.0 has a "Not authorized" reason code; 3.1.1 has no way to signal refusal,
@@ -1317,12 +1334,12 @@ final class PacketHandler
         // Re-check at publish time: authorization may have been revoked while the
         // connection was open, or between a delayed will being armed and firing.
         $clientId = $connection->getClientId();
-        if ($clientId !== null && !$this->authorize(
+        if ($clientId !== null && (!$this->authorize(
             fn(): bool => $this->authenticator->canPublish($clientId, $connection->getUsername(), $willTopic),
             'canPublish(will)',
             $clientId,
             $willTopic,
-        )) {
+        ) || ($connection->isWillRetain() && !$this->mayRetain($clientId, $connection->getUsername(), $willTopic)))) {
             $this->logger->warning('Will message denied for {clientId} on {topic}', [
                 'clientId' => LogSanitizer::forLog($clientId),
                 'topic' => LogSanitizer::forLog($willTopic),
