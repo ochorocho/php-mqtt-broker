@@ -144,6 +144,7 @@ parameter, and can drop the map.
 | `canSubscribe()` | Per topic filter in every SUBSCRIBE — **and again for every restored subscription when a client reconnects to a persistent session** |
 | `canPublish()` | Per inbound PUBLISH, plus once on the will topic at connect, plus again when a will is actually published |
 | `canReceive()` | Only if the authenticator implements `DeliveryAuthorizerInterface`: per message, per subscriber, just before it is sent |
+| `canRetain()` | Only if the authenticator implements `RetainAuthorizerInterface`: per inbound PUBLISH with the retain flag (an empty one too), after `canPublish()`; for a retained will at connect and when it is published |
 
 The session-restore case surprises people. A client reconnecting with
 `cleanSession: false` re-authorizes each of its stored subscriptions, so an
@@ -185,6 +186,28 @@ publisher is told nothing. It fails closed like every other check.
 It runs once per message per subscriber, on the broker's only thread. Answer it from
 memory — say, a rule set loaded in `authenticate()` per username — rather than from a
 database call.
+
+### Vetoing retained messages
+
+`canPublish()` sees only the topic, so an account that may publish to a topic may also
+retain there. For a command topic that matters: a retained command reaches every
+client that subscribes later, days after it was sent, with nobody watching.
+
+An authenticator that also implements `RetainAuthorizerInterface` is asked whether a
+message may stay as the topic's retained one:
+
+```php
+interface RetainAuthorizerInterface
+{
+    public function canRetain(string $clientId, ?string $username, string $topicName): bool;
+}
+```
+
+It is asked for each PUBLISH with the retain flag, including an empty one (which
+deletes the retained message), and for a retained will, at connect and again when the
+will goes out. A refusal refuses the whole PUBLISH, as `canPublish()` would: it is
+neither kept nor delivered, and a retained will that may not be retained refuses the
+connection. It fails closed like every other check.
 
 ### Failures deny rather than crash
 
